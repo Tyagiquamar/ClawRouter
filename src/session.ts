@@ -353,7 +353,7 @@ export function deriveSessionId(
  */
 export function hashRequestContent(lastUserContent: string, toolCallNames?: string[]): string {
   const normalized = lastUserContent.replace(/\s+/g, " ").trim().slice(0, 500);
-  const toolSuffix = toolCallNames?.length ? `|tools:${toolCallNames.sort().join(",")}` : "";
+  const toolSuffix = toolCallNames?.length ? `|tools:${[...toolCallNames].sort().join(",")}` : "";
   return createHash("sha256")
     .update(normalized + toolSuffix)
     .digest("hex")

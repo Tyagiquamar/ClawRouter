@@ -218,6 +218,14 @@ describe("hashRequestContent", () => {
     expect(h1).not.toBe(h2);
   });
 
+  it("does not mutate the caller's toolCallNames array", () => {
+    const toolNames = ["write_file", "read_file", "bash"];
+    const h1 = hashRequestContent("hello", toolNames);
+    const h2 = hashRequestContent("hello", ["bash", "read_file", "write_file"]);
+    expect(h1).toBe(h2);
+    expect(toolNames).toEqual(["write_file", "read_file", "bash"]);
+  });
+
   it("returns a 12-char hex string", () => {
     const h = hashRequestContent("test content");
     expect(h).toMatch(/^[0-9a-f]{12}$/);
