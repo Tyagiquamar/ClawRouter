@@ -454,6 +454,91 @@ describe("ResponseCache Edge Cases", () => {
       expect(cache2.get("b")).toBeUndefined();
       expect(cache2.get("c")?.body.toString()).toBe("c1");
     });
+
+    it("should keep expiration metadata bounded on repeated overwrites of the same key", () => {
+      const tinyCache = new ResponseCache({ maxSize: 1 });
+      const internal = tinyCache as unknown as {
+        expirationHeap: Array<{ expiresAt: number; key: string }>;
+      };
+
+      for (let i = 0; i < 10_000; i++) {
+        tinyCache.set("a", {
+          body: Buffer.from(`value-${i}`),
+          status: 200,
+          headers: {},
+          model: "gpt-4",
+        });
+      }
+
+      expect(tinyCache.getStats().size).toBe(1);
+      expect(tinyCache.getStats().evictions).toBe(0);
+      expect(internal.expirationHeap.length).toBe(1);
+      expect(tinyCache.get("a")?.body.toString()).toBe("value-9999");
+    });
+
+    it("should clean up expiration metadata when get() removes an expired entry", () => {
+      vi.useFakeTimers();
+      try {
+        const tinyCache = new ResponseCache({ maxSize: 1, defaultTTL: 10 });
+        const internal = tinyCache as unknown as {
+          expirationHeap: Array<{ expiresAt: number; key: string }>;
+        };
+
+        for (let i = 0; i < 100; i++) {
+          tinyCache.set("a", {
+            body: Buffer.from(`v-${i}`),
+            status: 200,
+            headers: {},
+            model: "gpt-4",
+          });
+        }
+        expect(internal.expirationHeap.length).toBe(1);
+
+        vi.advanceTimersByTime(11_000);
+        expect(tinyCache.get("a")).toBeUndefined();
+        expect(tinyCache.getStats().size).toBe(0);
+        expect(internal.expirationHeap.length).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("should keep expiration metadata aligned across multiple keys, overwrites, and evictions", () => {
+      const cache3 = new ResponseCache({ maxSize: 3 });
+      const internal = cache3 as unknown as {
+        expirationHeap: Array<{ expiresAt: number; key: string }>;
+      };
+
+      cache3.set("a", { body: Buffer.from("a1"), status: 200, headers: {}, model: "gpt-4" }, 30);
+      cache3.set("b", { body: Buffer.from("b1"), status: 200, headers: {}, model: "gpt-4" }, 60);
+      cache3.set("c", { body: Buffer.from("c1"), status: 200, headers: {}, model: "gpt-4" }, 90);
+
+      for (let i = 0; i < 50; i++) {
+        cache3.set(
+          "a",
+          { body: Buffer.from(`a-${i}`), status: 200, headers: {}, model: "gpt-4" },
+          120 + i,
+        );
+        cache3.set(
+          "b",
+          { body: Buffer.from(`b-${i}`), status: 200, headers: {}, model: "gpt-4" },
+          180 + i,
+        );
+      }
+
+      expect(cache3.getStats().size).toBe(3);
+      expect(cache3.getStats().evictions).toBe(0);
+      expect(internal.expirationHeap.length).toBe(3);
+
+      // Adding "d" evicts "c" (expiresAt +90s), preserving updated "a" and "b".
+      cache3.set("d", { body: Buffer.from("d1"), status: 200, headers: {}, model: "gpt-4" }, 100);
+      expect(cache3.getStats().size).toBe(3);
+      expect(internal.expirationHeap.length).toBe(3);
+      expect(cache3.get("a")?.body.toString()).toBe("a-49");
+      expect(cache3.get("b")?.body.toString()).toBe("b-49");
+      expect(cache3.get("c")).toBeUndefined();
+      expect(cache3.get("d")?.body.toString()).toBe("d1");
+    });
   });
 
   describe("size limit edge cases", () => {

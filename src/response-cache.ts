@@ -112,6 +112,7 @@ function normalizeForCache(obj: Record<string, unknown>): Record<string, unknown
 export class ResponseCache {
   private cache = new Map<string, CachedLLMResponse>();
   private expirationHeap: Array<{ expiresAt: number; key: string }> = [];
+  private expirationIndex = new Map<string, number>();
   private config: Required<ResponseCacheConfig>;
 
   // Stats for monitoring
@@ -185,6 +186,7 @@ export class ResponseCache {
     // Check expiration
     if (Date.now() > entry.expiresAt) {
       this.cache.delete(key);
+      this.removeExpiration(key);
       this.stats.misses++;
       return undefined;
     }
@@ -236,7 +238,30 @@ export class ResponseCache {
     };
 
     this.cache.set(key, entry);
+    this.upsertExpiration(key, expiresAt);
+  }
+
+  private upsertExpiration(key: string, expiresAt: number): void {
+    const existingIndex = this.expirationIndex.get(key);
+    if (existingIndex !== undefined) {
+      this.expirationHeap[existingIndex].expiresAt = expiresAt;
+      return;
+    }
+    this.expirationIndex.set(key, this.expirationHeap.length);
     this.expirationHeap.push({ expiresAt, key });
+  }
+
+  private removeExpiration(key: string): void {
+    const index = this.expirationIndex.get(key);
+    if (index === undefined) return;
+    const lastIndex = this.expirationHeap.length - 1;
+    if (index !== lastIndex) {
+      const last = this.expirationHeap[lastIndex];
+      this.expirationHeap[index] = last;
+      this.expirationIndex.set(last.key, index);
+    }
+    this.expirationHeap.pop();
+    this.expirationIndex.delete(key);
   }
 
   /**
@@ -247,23 +272,24 @@ export class ResponseCache {
 
     // First pass: remove expired entries
     this.expirationHeap.sort((a, b) => a.expiresAt - b.expiresAt);
+    let removeCount = 0;
 
-    while (this.expirationHeap.length > 0) {
-      const oldest = this.expirationHeap[0];
+    while (removeCount < this.expirationHeap.length) {
+      const oldest = this.expirationHeap[removeCount];
 
       // Check if entry still exists and matches
       const entry = this.cache.get(oldest.key);
       if (!entry || entry.expiresAt !== oldest.expiresAt) {
         // Stale heap entry, remove it
-        this.expirationHeap.shift();
+        removeCount++;
         continue;
       }
 
       if (oldest.expiresAt <= now) {
         // Expired, remove both
         this.cache.delete(oldest.key);
-        this.expirationHeap.shift();
         this.stats.evictions++;
+        removeCount++;
       } else {
         // Not expired, stop
         break;
@@ -271,13 +297,22 @@ export class ResponseCache {
     }
 
     // Second pass: if still at capacity, evict oldest
-    while (this.cache.size >= this.config.maxSize && this.expirationHeap.length > 0) {
-      const oldest = this.expirationHeap.shift()!;
+    while (this.cache.size >= this.config.maxSize && removeCount < this.expirationHeap.length) {
+      const oldest = this.expirationHeap[removeCount++];
       const entry = this.cache.get(oldest.key);
       if (entry && entry.expiresAt === oldest.expiresAt) {
         this.cache.delete(oldest.key);
         this.stats.evictions++;
       }
+    }
+
+    if (removeCount > 0) {
+      this.expirationHeap.splice(0, removeCount);
+    }
+
+    this.expirationIndex.clear();
+    for (let i = 0; i < this.expirationHeap.length; i++) {
+      this.expirationIndex.set(this.expirationHeap[i].key, i);
     }
   }
 
@@ -311,6 +346,7 @@ export class ResponseCache {
   clear(): void {
     this.cache.clear();
     this.expirationHeap = [];
+    this.expirationIndex.clear();
   }
 
   /**
