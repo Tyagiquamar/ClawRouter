@@ -220,8 +220,8 @@ export class ResponseCache {
       return;
     }
 
-    // Evict if at capacity
-    if (this.cache.size >= this.config.maxSize) {
+    // Evict if adding a new key at capacity
+    if (!this.cache.has(key) && this.cache.size >= this.config.maxSize) {
       this.evict();
     }
 
@@ -273,7 +273,8 @@ export class ResponseCache {
     // Second pass: if still at capacity, evict oldest
     while (this.cache.size >= this.config.maxSize && this.expirationHeap.length > 0) {
       const oldest = this.expirationHeap.shift()!;
-      if (this.cache.has(oldest.key)) {
+      const entry = this.cache.get(oldest.key);
+      if (entry && entry.expiresAt === oldest.expiresAt) {
         this.cache.delete(oldest.key);
         this.stats.evictions++;
       }

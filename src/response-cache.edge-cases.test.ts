@@ -425,6 +425,35 @@ describe("ResponseCache Edge Cases", () => {
       expect(cache5.getStats().size).toBe(5);
       expect(cache5.getStats().evictions).toBeGreaterThan(0);
     });
+
+    it("should not evict another entry when overwriting an existing key at capacity", () => {
+      const cache2 = new ResponseCache({ maxSize: 2 });
+
+      cache2.set("a", { body: Buffer.from("a1"), status: 200, headers: {}, model: "gpt-4" }, 60);
+      cache2.set("b", { body: Buffer.from("b1"), status: 200, headers: {}, model: "gpt-4" }, 120);
+      cache2.set("a", { body: Buffer.from("a2"), status: 200, headers: {}, model: "gpt-4" }, 300);
+
+      expect(cache2.getStats().size).toBe(2);
+      expect(cache2.getStats().evictions).toBe(0);
+      expect(cache2.get("a")?.body.toString()).toBe("a2");
+      expect(cache2.get("b")?.body.toString()).toBe("b1");
+    });
+
+    it("should ignore stale heap entries from overwritten keys during capacity eviction", () => {
+      const cache2 = new ResponseCache({ maxSize: 2 });
+
+      // Overwrite "a" with a longer TTL than "b" so the stale entry for "a" sits at the head.
+      cache2.set("a", { body: Buffer.from("a1"), status: 200, headers: {}, model: "gpt-4" }, 60);
+      cache2.set("b", { body: Buffer.from("b1"), status: 200, headers: {}, model: "gpt-4" }, 120);
+      cache2.set("a", { body: Buffer.from("a2"), status: 200, headers: {}, model: "gpt-4" }, 300);
+      // Inserting "c" must evict "b" (oldest live entry), not the refreshed "a".
+      cache2.set("c", { body: Buffer.from("c1"), status: 200, headers: {}, model: "gpt-4" }, 180);
+
+      expect(cache2.getStats().size).toBe(2);
+      expect(cache2.get("a")?.body.toString()).toBe("a2");
+      expect(cache2.get("b")).toBeUndefined();
+      expect(cache2.get("c")?.body.toString()).toBe("c1");
+    });
   });
 
   describe("size limit edge cases", () => {
