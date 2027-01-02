@@ -169,4 +169,150 @@ describe("fetchWithRetry abort and cleanup behavior", () => {
 
     await retainedClone.body?.cancel();
   });
+
+  it("uses fallback delay for malformed fractional Retry-After values like 1.5", async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const mockFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response("busy", { status: 429, headers: { "retry-after": "1.5" } }),
+        )
+        .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+
+      const promise = fetchWithRetry(mockFetch, "https://example.com/api", undefined, {
+        maxRetries: 1,
+        baseDelayMs: 1000,
+      });
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 1000);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const res = await promise;
+      expect(res.status).toBe(200);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("splits HTTP-date Retry-After delays beyond 2^31-1 ms into timer-safe abort-aware chunks", async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const warningSpy = vi.spyOn(process, "emitWarning");
+    try {
+      const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+      vi.setSystemTime(now);
+      const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+      const maxTimeoutMs = 2_147_483_647;
+      const futureDate = new Date(now + thirtyDaysMs).toUTCString();
+      const controller = new AbortController();
+
+      const mockFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response("busy", { status: 429, headers: { "retry-after": futureDate } }),
+        )
+        .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+
+      const promise = fetchWithRetry(
+        mockFetch,
+        "https://example.com/api",
+        { signal: controller.signal },
+        { maxRetries: 1, baseDelayMs: 500 },
+      );
+
+      await vi.advanceTimersByTimeAsync(maxTimeoutMs);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(warningSpy).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ type: "TimeoutOverflowWarning" }),
+      );
+      for (const [, delay] of setTimeoutSpy.mock.calls) {
+        if (typeof delay === "number") {
+          expect(delay).toBeLessThanOrEqual(maxTimeoutMs);
+        }
+      }
+
+      await vi.advanceTimersByTimeAsync(thirtyDaysMs - maxTimeoutMs);
+      const res = await promise;
+      expect(res.status).toBe(200);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      warningSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts cleanly during a chunked long Retry-After wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+      vi.setSystemTime(now);
+      const futureDate = new Date(now + 30 * 24 * 60 * 60 * 1000).toUTCString();
+      const controller = new AbortController();
+
+      const mockFetch = vi.fn(
+        async () => new Response("busy", { status: 429, headers: { "retry-after": futureDate } }),
+      );
+
+      const promise = fetchWithRetry(
+        mockFetch,
+        "https://example.com/api",
+        { signal: controller.signal },
+        { maxRetries: 1, baseDelayMs: 500 },
+      );
+      const rejection = expect(promise).rejects.toMatchObject({ name: "AbortError" });
+
+      await vi.advanceTimersByTimeAsync(1000);
+      controller.abort();
+
+      await rejection;
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles valid integer seconds, past HTTP-date, and non-date Retry-After values", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+      vi.setSystemTime(now);
+
+      const runCase = async (headerValue: string, expectedDelayMs: number) => {
+        const mockFetch = vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(
+            new Response("busy", { status: 429, headers: { "retry-after": headerValue } }),
+          )
+          .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+
+        const promise = fetchWithRetry(mockFetch, "https://example.com/api", undefined, {
+          maxRetries: 1,
+          baseDelayMs: 500,
+        });
+
+        if (expectedDelayMs > 0) {
+          await vi.advanceTimersByTimeAsync(expectedDelayMs - 1);
+          expect(mockFetch).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        const res = await promise;
+        expect(res.status).toBe(200);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      };
+
+      await runCase("1", 1000);
+      await runCase("not-a-date", 500);
+      await runCase(new Date(now - 5000).toUTCString(), 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

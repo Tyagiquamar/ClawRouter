@@ -35,13 +35,24 @@ function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+// RFC 9110 Section 5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and asctime().
+const HTTP_DATE_RE =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4})$/;
+
 function parseRetryAfterMs(retryAfter: string, fallbackMs: number): number {
   const trimmed = retryAfter.trim();
   if (/^-?\d+$/.test(trimmed)) {
     const seconds = Number(trimmed);
-    return seconds > 0 ? seconds * 1000 : 0;
+    if (!Number.isFinite(seconds)) return fallbackMs;
+    return seconds > 0 ? Math.min(seconds * 1000, Number.MAX_SAFE_INTEGER) : 0;
   }
-  const targetMs = Date.parse(trimmed);
+  if (!HTTP_DATE_RE.test(trimmed)) {
+    return fallbackMs;
+  }
+  const dateInput = trimmed.endsWith("GMT") ? trimmed : `${trimmed} GMT`;
+  const targetMs = Date.parse(dateInput);
   if (!Number.isNaN(targetMs)) {
     return Math.max(0, targetMs - Date.now());
   }
@@ -49,24 +60,34 @@ function parseRetryAfterMs(retryAfter: string, fallbackMs: number): number {
 }
 
 /** Sleep for a given number of milliseconds, aborting early if signal fires. */
-function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
-  if (!signal) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+async function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
   }
-  if (signal.aborted) {
-    return Promise.reject(createAbortError(signal));
+  let remaining = Math.max(0, ms);
+  while (remaining > 0) {
+    const chunk = Math.min(remaining, MAX_TIMEOUT_MS);
+    await new Promise<void>((resolve, reject) => {
+      if (!signal) {
+        setTimeout(resolve, chunk);
+        return;
+      }
+      if (signal.aborted) {
+        reject(createAbortError(signal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(createAbortError(signal));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, chunk);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    remaining -= chunk;
   }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(createAbortError(signal));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /**
